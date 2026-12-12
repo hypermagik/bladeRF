@@ -99,6 +99,11 @@ architecture simple of fifo_reader is
         meta_time_go    : std_logic;
         meta_fifo_empty : std_logic;
         meta_fifo_data  : std_logic_vector(META_FIFO_DATA_WIDTH-1 downto 0);
+        -- Timestamped messages (packet_en = '0') end on their last sample,
+        -- not on a FIFO read: see META_DOWNCOUNT.
+        ticks_left      : natural range 0 to 2*DMA_BUF_SIZE_SS;
+        next_p_time     : unsigned(63 downto 0);
+        next_cont       : std_logic;
     end record;
 
     constant META_FSM_RESET_VALUE : meta_fsm_t := (
@@ -113,7 +118,10 @@ architecture simple of fifo_reader is
         meta_p_time_r   => (others => '-'),
         meta_time_go    => '0',
         meta_fifo_empty => '1',
-        meta_fifo_data  => (others => '0')
+        meta_fifo_data  => (others => '0'),
+        ticks_left      => 0,
+        next_p_time     => (others => '0'),
+        next_cont       => '0'
     );
 
     signal meta_current : meta_fsm_t := META_FSM_RESET_VALUE;
@@ -142,6 +150,7 @@ architecture simple of fifo_reader is
         packet_control      : packet_control_t;
         packet_data_cache   : std_logic_vector(31 downto 0);
         fifo_read           : std_logic;
+        tick                : std_logic;
         out_samples         : sample_streams_t(out_samples'range);
         eight_bit_sample_sel: std_logic;
 
@@ -162,6 +171,7 @@ architecture simple of fifo_reader is
         packet_control      => PACKET_CONTROL_DEFAULT,
         packet_data_cache   => (others => '0'),
         fifo_read           => '0',
+        tick                => '0',
         out_samples         => (others => ZERO_SAMPLE),
         eight_bit_sample_sel => '0',
         packed_buffer       => (others => '0'),
@@ -170,6 +180,13 @@ architecture simple of fifo_reader is
 
     signal fifo_current : fifo_fsm_t := FIFO_FSM_RESET_VALUE;
     signal fifo_future  : fifo_fsm_t := FIFO_FSM_RESET_VALUE;
+
+    -- Sample times (one sample of every enabled channel) in one message
+    signal msg_ticks    : natural range 0 to 2*DMA_BUF_SIZE_SS := 0;
+
+    -- The sample issued last was the last one of its message, and the next
+    -- message may not follow it at once
+    signal msg_done     : std_logic;
 
 begin
 
@@ -192,6 +209,44 @@ begin
             end if;
         end if;
     end process;
+
+
+    -- A message carries dma_buf_size - 4 words of samples (dma_buf_size - 8
+    -- in 12-bit packed mode, whose GPIF drops 4 pad words): one sample per
+    -- word, two with 8-bit samples, 4/3 packed, shared by the enabled
+    -- channels.
+    calc_msg_ticks : process( clock, reset )
+        variable n : natural range 0 to 2*DMA_BUF_SIZE_SS;
+    begin
+        if( reset = '1' ) then
+            msg_ticks <= 0;
+        elsif( rising_edge(clock) ) then
+            if( highly_packed_mode_en = '1' ) then
+                -- Constants, so that no divider is built
+                if( dma_buf_size = DMA_BUF_SIZE_HS ) then
+                    n := ((DMA_BUF_SIZE_HS - 8) * 4) / 3;
+                else
+                    n := ((DMA_BUF_SIZE_SS - 8) * 4) / 3;
+                end if;
+            elsif( eight_bit_mode_en = '1' ) then
+                n := (dma_buf_size - 4) * 2;
+            else
+                n := dma_buf_size - 4;
+            end if;
+            if( fifo_current.enabled_channels = 2 ) then
+                n := n / 2;
+            end if;
+            msg_ticks <= n;
+        end if;
+    end process;
+
+
+    -- meta_time_go still reads '1' in the cycle after the last sample of a
+    -- message that the next one does not follow; no sample may go then.
+    msg_done <= '1' when meta_current.state = META_DOWNCOUNT and packet_en = '0' and
+                         fifo_current.tick = '1' and meta_current.ticks_left <= 1 and
+                         meta_current.next_cont = '0'
+                else '0';
 
 
     -- ------------------------------------------------------------------------
@@ -267,11 +322,8 @@ begin
                    packet_len := to_integer(unsigned(meta_current.meta_cache(15 downto 0)));
                    meta_future.dma_downcount <= packet_len - 1;
                 else
-                   if( highly_packed_mode_en = '1' ) then
-                      meta_future.dma_downcount <= dma_buf_size - 8;
-                   else
-                      meta_future.dma_downcount <= dma_buf_size - 4;
-                   end if;
+                   meta_future.ticks_left  <= msg_ticks;
+                   meta_future.next_p_time <= meta_current.meta_p_time + msg_ticks;
                 end if;
 
                 if( (timestamp >= meta_current.meta_p_time or meta_current.meta_p_time = MAX_TIMESTAMP)
@@ -287,13 +339,39 @@ begin
 
                 meta_future.meta_time_go  <= '1';
                 if( packet_en = '0' ) then
-                   if( fifo_current.fifo_read = '1') then
-                      meta_future.dma_downcount <= meta_current.dma_downcount - NUM_STREAMS;
+                   -- The next message (at the meta FIFO's head) follows this
+                   -- one without a gap, or is to be sent now. Messages last
+                   -- hundreds of samples, far longer than the few cycles
+                   -- the head takes to settle after a read.
+                   if( meta_current.meta_fifo_empty = '0' and
+                       (meta_current.meta_p_time_r = meta_current.next_p_time or
+                        meta_current.meta_p_time_r = META_NOW) ) then
+                      meta_future.next_cont <= '1';
+                   else
+                      meta_future.next_cont <= '0';
                    end if;
-                   if( meta_current.dma_downcount <= 2 ) then
-                       -- Look for 2 because of the 2 cycles passing
-                       -- through META_LOAD and META_WAIT after this.
-                       meta_future.state <= META_LOAD;
+
+                   -- Count the samples issued, so that the message ends on
+                   -- its last sample whatever the sample format: the last
+                   -- FIFO read can come before it (12-bit packed) or with it.
+                   if( fifo_current.tick = '1' ) then
+                      if( meta_current.ticks_left > 1 ) then
+                         meta_future.ticks_left <= meta_current.ticks_left - 1;
+                      elsif( meta_current.next_cont = '1' ) then
+                         -- Go straight on into the next message
+                         meta_future.meta_read   <= '1';
+                         meta_future.meta_cache  <= meta_current.meta_fifo_data;
+                         meta_future.meta_p_time <= meta_current.meta_p_time_r;
+                         meta_future.next_p_time <= meta_current.meta_p_time_r + msg_ticks;
+                         meta_future.ticks_left  <= msg_ticks;
+                         meta_future.next_cont   <= '0';
+                         meta_future.meta_pkt_sop <= '1';
+                      else
+                         -- Hold the samples until the next message's time
+                         meta_future.meta_time_go <= '0';
+                         meta_future.ticks_left   <= 0;
+                         meta_future.state        <= META_LOAD;
+                      end if;
                    end if;
                 else
                    if( fifo_current.packet_control.data_valid = '1') then
@@ -532,12 +610,20 @@ begin
 
         variable unpacked : sample_streams_t(out_samples'range);
         variable read_req : std_logic := '0';
+        -- In 12-bit packed mode the fourth sample time of each three-word
+        -- group comes from packed_buffer alone, so it needs no FIFO data:
+        -- the end of a burst must not wait for the host's next one.
+        variable buffered : boolean;
 
     begin
 
         fifo_future <= fifo_current;
 
+        buffered := highly_packed_mode_en = '1' and NUM_STREAMS = 2 and
+                    fifo_current.packed_cycle = 3;
+
         fifo_future.fifo_read <= '0';
+        fifo_future.tick      <= '0';
         fifo_future.packet_control.pkt_sop <= meta_current.meta_pkt_sop;
 
         fifo_future.packet_control.data_valid <= '0';
@@ -640,8 +726,9 @@ begin
                     -- Pause for a spell
                     fifo_future.state <= READ_HOLDOFF;
 
-                elsif( fifo_empty = '0' and
-                       (meta_en = '0' or (meta_en = '1' and meta_current.meta_time_go = '1')) ) then
+                elsif( (fifo_empty = '0' or buffered) and
+                       (meta_en = '0' or (meta_en = '1' and meta_current.meta_time_go = '1' and
+                                          msg_done = '0')) ) then
 
                     -- Check for valid data request
                     read_req := '0';
@@ -653,6 +740,7 @@ begin
 
                     -- Received a valid data request
                     if( read_req = '1' ) then
+                        fifo_future.tick <= '1';
                         if( fifo_current.samples_left = 0 ) then
                             fifo_future.samples_left <= fifo_current.samples_left_init;
                             fifo_future.ch_shift     <= 0;
@@ -713,7 +801,7 @@ begin
             end loop;
         end if;
 
-        if( fifo_empty = '1' and packet_en = '0' ) then
+        if( fifo_empty = '1' and packet_en = '0' and not buffered ) then
             -- Re-evaluate the MIMO settings
             fifo_future.state <= FIFO_FSM_RESET_VALUE.state;
         end if;
