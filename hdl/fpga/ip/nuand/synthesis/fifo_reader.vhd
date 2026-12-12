@@ -96,6 +96,8 @@ architecture simple of fifo_reader is
         meta_cache      : std_logic_vector(META_FIFO_DATA_WIDTH-1 downto 0);
         meta_p_time     : unsigned(63 downto 0);
         meta_p_time_r   : unsigned(63 downto 0);
+        p_time_m1_r     : unsigned(63 downto 0);
+        meta_p_time_m1  : unsigned(63 downto 0);
         meta_time_go    : std_logic;
         meta_fifo_empty : std_logic;
         meta_fifo_data  : std_logic_vector(META_FIFO_DATA_WIDTH-1 downto 0);
@@ -116,6 +118,8 @@ architecture simple of fifo_reader is
         meta_cache      => (others => '0'),
         meta_p_time     => (others => '-'),
         meta_p_time_r   => (others => '-'),
+        p_time_m1_r     => (others => '-'),
+        meta_p_time_m1  => (others => '-'),
         meta_time_go    => '0',
         meta_fifo_empty => '1',
         meta_fifo_data  => (others => '0'),
@@ -188,6 +192,13 @@ architecture simple of fifo_reader is
     -- message may not follow it at once
     signal msg_done     : std_logic;
 
+    -- "timestamp >= meta_p_time", one cycle late but exact: see time_compare
+    signal ts_r         : unsigned(63 downto 0) := (others => '0');
+    signal ts_r2_b0     : std_logic := '0';
+    signal ts_ge0       : std_logic := '0';
+    signal ts_ge1       : std_logic := '0';
+    signal ts_reached   : std_logic;
+
 begin
 
     -- Throw compile/synthesis error if things don't make sense
@@ -241,6 +252,34 @@ begin
     end process;
 
 
+    -- The 64-bit "timestamp >= meta_p_time" in META_WAIT gets a cycle of its
+    -- own. The timestamp goes up by 1 every other clock (time_tamer), so in
+    -- two clocks it rises by at most 1. One cycle ahead, compare the
+    -- timestamp of two clocks ago with the meta_p_time that META_WAIT will
+    -- see, and with that value less 1; then pick by whether the timestamp
+    -- has moved since. The result is what the direct compare gave.
+    time_compare : process( clock )
+        variable x, x1 : unsigned(63 downto 0);
+    begin
+        if( rising_edge(clock) ) then
+            ts_r     <= timestamp;
+            ts_r2_b0 <= ts_r(0);
+            -- META_LOAD sets meta_p_time from meta_p_time_r for the next cycle
+            if( meta_current.state = META_LOAD ) then
+                x  := meta_current.meta_p_time_r;
+                x1 := meta_current.p_time_m1_r;
+            else
+                x  := meta_current.meta_p_time;
+                x1 := meta_current.meta_p_time_m1;
+            end if;
+            if( ts_r >= x ) then ts_ge0 <= '1'; else ts_ge0 <= '0'; end if;
+            if( ts_r >= x1 ) then ts_ge1 <= '1'; else ts_ge1 <= '0'; end if;
+        end if;
+    end process;
+
+    ts_reached <= ts_ge1 when timestamp(0) /= ts_r2_b0 else ts_ge0;
+
+
     -- meta_time_go still reads '1' in the cycle after the last sample of a
     -- message that the next one does not follow; no sample may go then.
     msg_done <= '1' when meta_current.state = META_DOWNCOUNT and packet_en = '0' and
@@ -288,14 +327,16 @@ begin
         -- to send when its timestamp actually arrives.
         meta_time := unsigned(meta_fifo_data(95 downto 32)) - 1;
         meta_future.meta_p_time_r <= meta_time;
+        meta_future.p_time_m1_r   <= unsigned(meta_fifo_data(95 downto 32)) - 2;
 
         case meta_current.state is
 
             when META_LOAD =>
 
                 meta_future.skip_padding <= '0';
-                meta_future.meta_p_time <= meta_current.meta_p_time_r;
-                meta_future.meta_cache  <= meta_current.meta_fifo_data;
+                meta_future.meta_p_time    <= meta_current.meta_p_time_r;
+                meta_future.meta_p_time_m1 <= meta_current.p_time_m1_r;
+                meta_future.meta_cache     <= meta_current.meta_fifo_data;
 
                 if( meta_current.dma_downcount = NUM_STREAMS ) then
                     meta_future.dma_downcount <= 0;
@@ -306,7 +347,9 @@ begin
                                (packet_en = '1' and packet_ready = '1') ) ) then
                        meta_future.meta_read <= '1';
                        meta_future.state     <= META_WAIT;
-                       if( packet_en = '1' or (meta_current.meta_p_time_r > timestamp and meta_current.meta_p_time_r /= META_NOW) ) then
+                       -- Only a message to be sent now starts here; META_WAIT
+                       -- compares the timestamp of the others.
+                       if( packet_en = '1' or meta_current.meta_p_time_r /= META_NOW ) then
                              meta_future.meta_time_go  <= '0';
                           else
                              meta_future.meta_time_go  <= '1';
@@ -326,7 +369,7 @@ begin
                    meta_future.next_p_time <= meta_current.meta_p_time + msg_ticks;
                 end if;
 
-                if( (timestamp >= meta_current.meta_p_time or meta_current.meta_p_time = MAX_TIMESTAMP)
+                if( (ts_reached = '1' or meta_current.meta_p_time = MAX_TIMESTAMP)
                         and ( packet_en = '0' or ( packet_en = '1' and packet_ready = '1' ) ) ) then
                     meta_future.meta_time_go <= '1';
                     meta_future.state        <= META_DOWNCOUNT;
@@ -362,6 +405,7 @@ begin
                          meta_future.meta_read   <= '1';
                          meta_future.meta_cache  <= meta_current.meta_fifo_data;
                          meta_future.meta_p_time <= meta_current.meta_p_time_r;
+                         meta_future.meta_p_time_m1 <= meta_current.p_time_m1_r;
                          meta_future.next_p_time <= meta_current.meta_p_time_r + msg_ticks;
                          meta_future.ticks_left  <= msg_ticks;
                          meta_future.next_cont   <= '0';
